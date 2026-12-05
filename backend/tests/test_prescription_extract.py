@@ -17,7 +17,7 @@ def gemini(tmp_path, monkeypatch):
     monkeypatch.setattr(extract.get_settings(), "DEMO_CACHE", False)
     sent, answer = [], {}
 
-    def fake(parts, prompt, schema, check=None, system=None):
+    def fake(parts, prompt, schema, check=None, system=None, **kw):
         sent.append(prompt)
         assert system and "only read and extract" in system  # the system prompt goes with every reading
         return GeminiResult(answer["scan"], "mock-model", 5)
@@ -78,3 +78,53 @@ def test_prompt_states_the_reading_rules(gemini):
     assert "never write the patient's name" in p
     assert "partial" in p and "unreadable" in p and "drug_text to an empty string" in p
     assert "1+0+1" in p and "bd" in p and "duration" in p
+
+
+# ---------- better reading: brand hint list, thinking level, image size ----------
+
+def _capture(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(extract.get_settings(), "DEMO_CACHE", False)
+    seen = {}
+
+    def fake(parts, prompt, schema, check=None, system=None, **kw):
+        seen.update(prompt=prompt, kw=kw, parts=parts)
+        return GeminiResult(RxScan(lines=[rx(1, "Zantak", confidence=0.4, legibility="partial")], image_issue="none"),
+                            "mock-model", 5)
+
+    monkeypatch.setattr(extract, "generate_json", fake)
+    return seen
+
+
+def test_brand_names_are_in_the_prompt_as_a_hint_only(monkeypatch, tmp_path):
+    seen = _capture(monkeypatch, tmp_path)
+    extract.extract_prescription(JPG, "image/jpeg")
+    p = seen["prompt"]
+    assert "Calpol" in p and "Augmentin" in p            # brand names are listed
+    assert "amoxicillin + clavulanic acid" not in p      # generic names are not
+    low = p.lower()
+    assert "only to help you read" in low and "clearly matches" in low
+    assert "copy exactly what you see" in low and "do not guess" in low
+    assert "do not pick a name from the list" in low and "do not replace" in low
+
+
+def test_python_never_changes_the_name_gemini_read(monkeypatch, tmp_path):
+    seen = _capture(monkeypatch, tmp_path)
+    [ln] = extract.extract_prescription(JPG, "image/jpeg").scan.lines
+    assert seen and ln.drug_text == "Zantak" and ln.legibility == "partial" and ln.confidence == 0.4
+
+
+def test_only_the_prescription_asks_for_medium_thinking(monkeypatch, tmp_path):
+    seen = _capture(monkeypatch, tmp_path)
+    extract.extract_prescription(JPG, "image/jpeg")
+    assert seen["kw"].get("thinking_level") == "medium"
+
+
+def test_prescription_keeps_more_pixels_than_a_pack():
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (3000, 2000), "white").save(buf, "JPEG")
+    rx_img = Image.open(io.BytesIO(extract.shrink_image(buf.getvalue(), "image/jpeg", extract.RX_MAX_SIDE_PX)[0]))
+    pack_img = Image.open(io.BytesIO(extract.shrink_image(buf.getvalue(), "image/jpeg")[0]))
+    assert max(rx_img.size) == 2400 and max(pack_img.size) == 1600

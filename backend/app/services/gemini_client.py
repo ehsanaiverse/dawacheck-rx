@@ -51,7 +51,7 @@ class GeminiResult:
 
 
 def _call_once(client: genai.Client, model: str, parts: list, prompt: str, schema: type[BaseModel],
-               timeout_s: float, kb: int, system: str | None = None):
+               timeout_s: float, kb: int, system: str | None = None, thinking_level: str = "low"):
     """One SDK call with a hard wall-clock limit. httpx's timeout is per read, not total, so the SDK call
     runs in a daemon thread and we stop waiting after timeout_s (HttpOptions.timeout is in milliseconds)."""
     box: dict = {}
@@ -65,7 +65,7 @@ def _call_once(client: genai.Client, model: str, parts: list, prompt: str, schem
                     system_instruction=system or None,
                     response_mime_type="application/json",
                     response_schema=schema,
-                    thinking_config=types.ThinkingConfig(thinking_level="low"),
+                    thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
                     http_options=types.HttpOptions(timeout=int(timeout_s * 1000)),
                 ),
             )
@@ -117,7 +117,8 @@ class _Budget:
         return self.deadline - time.monotonic()
 
 
-def _call_with_backoff(client, parts, prompt, schema, settings, budget: _Budget, kb: int, system: str | None = None):
+def _call_with_backoff(client, parts, prompt, schema, settings, budget: _Budget, kb: int, system: str | None = None,
+                       thinking_level: str = "low"):
     """429/503 on the main model: wait 1 s and try it again, then try the fallback model once (if set).
     A timeout on the main model goes straight to the fallback. Calls come out of `budget` (max 3 per request)."""
     main, fallback = settings.GEMINI_MODEL, settings.GEMINI_FALLBACK_MODEL
@@ -132,7 +133,7 @@ def _call_with_backoff(client, parts, prompt, schema, settings, budget: _Budget,
         budget.calls -= 1
         try:
             return _call_once(client, model, parts, prompt, schema, min(settings.GEMINI_TIMEOUT_S, left), kb,
-                              system), model
+                              system, thinking_level), model
         except _Busy as e:
             busy_codes[model] = e.code
             if model != main:
@@ -166,13 +167,15 @@ def generate_json(
     check: Callable[[BaseModel], None] | None = None,
     system: str | None = None,
     budget: "_Budget | None" = None,
+    thinking_level: str = "low",
 ) -> GeminiResult:
     """Call Gemini for JSON matching `schema`. `check` raises ValueError for extra rules (e.g. image_index range).
     `system`: the system instruction (prompts/system.txt for extraction): read and extract only, never advise.
     Invalid JSON is retried once with the error appended to the prompt.
     Everything (retries, backoff, fallback, JSON retry) stays within GEMINI_TOTAL_S seconds.
     `budget`: share one request's budget across several generate_json calls (the chat assistant: photo reading
-    plus phrasing, still at most MAX_CALLS calls in all). Default: a fresh budget for this call."""
+    plus phrasing, still at most MAX_CALLS calls in all). Default: a fresh budget for this call.
+    `thinking_level`: "low" for everything except the handwritten prescription reading, which asks for "medium"."""
     settings = get_settings()
     if not settings.GEMINI_API_KEY:
         raise GeminiError(502, "gemini_setup", "GEMINI_API_KEY is not set in backend/.env.")
@@ -185,7 +188,8 @@ def generate_json(
             f"{prompt}\n\nYour previous answer was invalid: {error}\nReturn JSON that matches the schema exactly."
         )
         start = time.monotonic()
-        resp, model_id = _call_with_backoff(client, parts, full_prompt, schema, settings, budget, kb, system)
+        resp, model_id = _call_with_backoff(client, parts, full_prompt, schema, settings, budget, kb, system,
+                                                thinking_level)
         latency_ms = int((time.monotonic() - start) * 1000)
         try:
             data = schema.model_validate_json(resp.text or "")

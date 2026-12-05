@@ -28,7 +28,7 @@ def gemini(tmp_path, monkeypatch):
     monkeypatch.setattr(extract.get_settings(), "DEMO_CACHE", False)
     sent, answer = {}, {}
 
-    def fake(parts, prompt, schema, check=None, system=None):
+    def fake(parts, prompt, schema, check=None, system=None, **kw):
         sent.update(prompt=prompt, system=system)
         if check:
             check(answer["scan"])
@@ -114,3 +114,37 @@ def test_system_prompt_reaches_the_gemini_config(monkeypatch):
     monkeypatch.setattr(gemini_client.get_settings(), "GEMINI_API_KEY", "test-key")
     gemini_client.generate_json([], "read the pack", PackScan, system="only read and extract")
     assert seen["system"] == "only read and extract"
+
+
+def test_packs_do_not_ask_for_more_thinking(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(extract.get_settings(), "DEMO_CACHE", False)
+    seen = {}
+
+    def fake(parts, prompt, schema, check=None, system=None, **kw):
+        seen.update(kw=kw, prompt=prompt)
+        return GeminiResult(PackScan(items=[], image_issue="none"), "mock-model", 5)
+
+    monkeypatch.setattr(extract, "generate_json", fake)
+    extract.extract_packs([(JPG, "image/jpeg")])
+    assert "thinking_level" not in seen["kw"] and "Common Pakistani brand names" not in seen["prompt"]
+
+
+def test_thinking_level_reaches_the_gemini_config(monkeypatch):
+    from app.services import gemini_client
+    levels = []
+
+    class Models:
+        def generate_content(self, model, contents, config):
+            levels.append(config.thinking_config.thinking_level)
+            return type("R", (), {"text": PackScan(items=[], image_issue="none").model_dump_json()})()
+
+    class Client:
+        def __init__(self, api_key):
+            self.models = Models()
+
+    monkeypatch.setattr(gemini_client.genai, "Client", Client)
+    monkeypatch.setattr(gemini_client.get_settings(), "GEMINI_API_KEY", "test-key")
+    gemini_client.generate_json([], "p", PackScan)
+    gemini_client.generate_json([], "p", PackScan, thinking_level="medium")
+    assert [str(x).lower().split(".")[-1] for x in levels] == ["low", "medium"]

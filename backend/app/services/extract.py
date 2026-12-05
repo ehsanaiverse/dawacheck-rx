@@ -1,5 +1,6 @@
 """extract_packs() (P2) and extract_prescription() (P4). Gemini reads; nothing here decides."""
 import io
+import json
 import logging
 import re
 from dataclasses import dataclass
@@ -10,7 +11,7 @@ from pydantic import ValidationError
 
 from app.config import PROMPTS_DIR, get_settings
 from app.schemas import PackScan, RxScan
-from app.services import demo_cache
+from app.services import brand_generic, demo_cache
 from app.services.gemini_client import GeminiError, generate_json
 
 
@@ -23,20 +24,21 @@ class PackExtraction:
 
 
 log = logging.getLogger("dawacheck.extract")
-MAX_SIDE_PX = 1600
-JPEG_QUALITY = 85
+MAX_SIDE_PX = 1600      # medicine packs
+RX_MAX_SIDE_PX = 2400   # handwritten prescriptions: thin pen strokes need more pixels
+JPEG_QUALITY = 90
 
 
-def shrink_image(data: bytes, mime: str) -> tuple[bytes, str]:
-    """Resize to at most MAX_SIDE_PX on the long side and re-encode as JPEG (smaller upload, faster Gemini).
+def shrink_image(data: bytes, mime: str, max_side: int = MAX_SIDE_PX) -> tuple[bytes, str]:
+    """Resize to at most max_side (default MAX_SIDE_PX) on the long side and re-encode as JPEG (smaller upload, faster Gemini).
     Falls back to the original bytes if Pillow can't read the image."""
     try:
         with Image.open(io.BytesIO(data)) as im:
-            if (max(im.size) <= MAX_SIDE_PX and mime == "image/jpeg"
+            if (max(im.size) <= max_side and mime == "image/jpeg"
                     and im.getexif().get(0x0112, 1) == 1):  # already small and upright: re-encoding only adds bytes
                 return data, mime
             im = ImageOps.exif_transpose(im)  # keep phone photos upright
-            im.thumbnail((MAX_SIDE_PX, MAX_SIDE_PX), Image.LANCZOS)
+            im.thumbnail((max_side, max_side), Image.LANCZOS)
             if im.mode != "RGB":
                 im = im.convert("RGB")
             out = io.BytesIO()
@@ -144,6 +146,28 @@ def drop_vitals(scan: RxScan) -> RxScan:
     return scan.model_copy(update={"lines": [ln.model_copy(update={"line_no": i}) for i, ln in enumerate(lines, 1)]})
 
 
+def _brand_names() -> list[str]:
+    """Brand names only (never generics) from the seed list, in file order, without repeats."""
+    try:
+        entries = json.loads(brand_generic.SEED_PATH.read_text(encoding="utf-8"))["entries"]
+    except (OSError, ValueError, KeyError):
+        return []
+    return list(dict.fromkeys(str(e["brand"]).strip() for e in entries if str(e.get("brand", "")).strip()))
+
+
+def rx_prompt() -> str:
+    """prescription.txt plus a hint list of common Pakistani brand names. It only helps reading: nothing in Python
+    ever swaps or corrects what Gemini returns, and the user confirms every line."""
+    names = _brand_names()
+    base = _read_prompt("prescription.txt")
+    if not names:
+        return base
+    return (f"{base}\n\nCommon Pakistani brand names (a hint for reading only): {', '.join(names)}.\n"
+            "Use this list only to help you read. Write a name from it only when the handwriting clearly matches "
+            "that name. Otherwise copy exactly what you see, letter by letter. Do not guess. Do not pick a name "
+            "from the list because it looks close, and do not replace what is written with a name from the list.")
+
+
 def _cached_rx(image: bytes) -> RxExtraction | None:
     hit = demo_cache.read(demo_cache.cache_key("prescription", [image]))
     try:
@@ -156,10 +180,11 @@ def extract_prescription(image: bytes, mime: str) -> RxExtraction:
     """One prescription photo. Same cache rules as extract_packs (SPEC 7.5). Raises GeminiError on failure."""
     if get_settings().DEMO_CACHE and (hit := _cached_rx(image)):
         return hit
-    data, sent_mime = shrink_image(image, mime)
+    data, sent_mime = shrink_image(image, mime, RX_MAX_SIDE_PX)
     try:
         result = generate_json([types.Part.from_bytes(data=data, mime_type=sent_mime)],
-                               _read_prompt("prescription.txt"), RxScan, system=_read_prompt("system.txt"))
+                               rx_prompt(), RxScan, system=_read_prompt("system.txt"),
+                               thinking_level="medium")
     except GeminiError as e:
         if hit := _cached_rx(image):
             log.warning("gemini failed (%s); serving saved demo answer", e.code)
